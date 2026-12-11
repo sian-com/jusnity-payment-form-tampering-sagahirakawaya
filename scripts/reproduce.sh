@@ -22,9 +22,11 @@ trap cleanup EXIT
 
 echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
 ready_ok=0
+variant=""
 for _ in $(seq 1 30); do
   resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
   if python3 -c 'import sys,json; d=json.loads(sys.argv[1]); sys.exit(0 if d.get("service")=="jusnity-lab-payment-shop" else 1)' "$resp" 2>/dev/null; then
+    variant="$(python3 -c 'import sys,json; print(json.loads(sys.argv[1]).get("variant",""))' "$resp" 2>/dev/null || true)"
     ready_ok=1
     break
   fi
@@ -32,6 +34,10 @@ for _ in $(seq 1 30); do
 done
 if [[ "$ready_ok" -ne 1 ]]; then
   echo "ERROR: jusnity-lab-payment-shop did not become ready on ${BASE_URL}" >&2
+  exit 1
+fi
+if [[ "$variant" == "hardened-solution" ]]; then
+  echo "ERROR: detected variant=hardened-solution on ${BASE_URL}; reproduce.sh targets vulnerable main (run docker compose down -v on solution first)" >&2
   exit 1
 fi
 
