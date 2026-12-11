@@ -1,0 +1,6 @@
+body { font-family: sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; }
+h1 { font-size: 1.4rem; }
+fieldset { margin-bottom: 1rem; }
+label { display: block; margin: 0.4rem 0; }
+input, select { width: 100%; padding: 0.3rem; box-sizing: border-box; }
+.notice { font-size: 0.85rem; color: #555; }

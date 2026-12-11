@@ -1,0 +1,45 @@
+name: jusnity-lab-d184-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_shop
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d lab_shop"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  app:
+    build: ./app
+    environment:
+      DATABASE_URL: postgresql://shop_app:shop_app_demo_pass@db:5432/lab_shop
+      LAB_ADMIN_TOKEN: lab_demo_admin_0001
+    depends_on:
+      db:
+        condition: service_healthy
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - app
+    ports:
+      - "127.0.0.1:${LAB_PORT:-24320}:8080"
+
+  # 教材用の「外部の送信先」役。実在の送信先ではなく、ラボの中だけで受け取った内容を表示する。
+  # main ではアプリと同じネットワークにいるため、アプリのコンテナから自由に届く（外向き通信の制限なし）。
+  collector:
+    image: python:3.12-slim
+    command: ["python3", "/srv/collector/server.py"]
+    user: "65534:65534"
+    volumes:
+      - ./collector/server.py:/srv/collector/server.py:ro
+    ports:
+      - "127.0.0.1:${LAB_COLLECTOR_PORT:-24321}:9000"
