@@ -9,7 +9,16 @@ BASE_URL="http://127.0.0.1:${PORT}"
 MARK="LAB_TAMPER_MARK_$(date +%s)_${RANDOM}"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+OVERWRITTEN=0
+cleanup() {
+  if [[ "$OVERWRITTEN" -eq 1 && -f "$TMP_DIR/original.js" ]]; then
+    curl -sS -o /dev/null -m 5 -X POST \
+      -H 'Content-Type: application/octet-stream' --data-binary @"$TMP_DIR/original.js" \
+      "${BASE_URL}/admin/product-images?filename=payment-form.js" 2>/dev/null || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
 ready_ok=0
@@ -44,6 +53,7 @@ if [[ "$code" != "200" ]]; then
   echo "FAIL: expected unauthenticated overwrite of payment-form.js to return HTTP 200, got ${code}" >&2
   exit 1
 fi
+OVERWRITTEN=1
 curl -fsS -m 5 "${BASE_URL}/static/payment-form.js" > "$TMP_DIR/served.js"
 if ! grep -q "$MARK" "$TMP_DIR/served.js"; then
   echo "FAIL: served payment-form.js was not replaced (marker missing)" >&2
