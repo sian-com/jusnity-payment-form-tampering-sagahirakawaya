@@ -2,13 +2,15 @@
 
 4層の修正：
 - Layer 1（アップロード入口）：/admin/product-images に管理者認証を必須にし、ファイル名・拡張子・
-  保存先パスを検査する。画像のみ uploads/ 配下に保存し、決済スクリプトの上書きやパス外書き込みを拒否。
-- Layer 2（配信堅牢化）：/checkout に厳格な CSP を付け、payment-form.js に SRI（integrity）を付与。
+  保存先パス・ファイル内容（マジックバイト）を検査する。画像のみ uploads/ 配下に保存し、
+  決済スクリプトの上書きやパス外書き込みを拒否。
+- Layer 2（配信堅牢化）：/checkout に厳格な CSP を付け、payment-form.js にビルド時マニフェスト由来の
+  固定 SRI（integrity）を付与。
 - Layer 3（外向き通信遮断）：docker-compose.yml 側でネットワークを分離（app は内部網のみ）。
-- Layer 4（改ざん検知・運用）：公開アセットを期待ハッシュと突き合わせ、不一致を integrity_alerts に
-  記録し、管理者向けに検証結果を返す（/admin/integrity）。個人情報・カード情報は記録しない。
+- Layer 4（改ざん検知・運用）：公開アセットを期待ハッシュと突き合わせ、不一致時は配信を停止して
+  integrity_alerts に重複なく記録し、管理者向けに検証結果を返す（/admin/integrity）。
+  個人情報・カード情報は記録しない。
 """
-import base64
 import hashlib
 import hmac
 import html
@@ -21,7 +23,7 @@ from typing import Optional
 
 import psycopg
 from psycopg.rows import dict_row
-from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -85,26 +87,51 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def sri_for(name: str) -> str:
-    data = (STATIC_DIR / name).read_bytes()
-    digest = hashlib.sha384(data).digest()
-    return "sha384-" + base64.b64encode(digest).decode("ascii")
-
-
 def expected_manifest() -> dict:
     if MANIFEST_PATH.exists():
         return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     return {}
 
 
-def check_integrity() -> dict:
-    """公開アセットを期待ハッシュと突き合わせ、不一致を記録して結果を返す。"""
+def expected_sha256(manifest: dict, name: str) -> Optional[str]:
+    entry = manifest.get(name)
+    if isinstance(entry, dict):
+        val = entry.get("sha256")
+        return val if isinstance(val, str) else None
+    return entry if isinstance(entry, str) else None
+
+
+def sri_for(name: str) -> str:
+    # Layer 2：実行時ファイルではなく、ビルド時に生成した期待マニフェストから固定の SRI を取得する。
+    manifest = expected_manifest()
+    entry = manifest.get(name)
+    if isinstance(entry, dict) and isinstance(entry.get("sri"), str) and entry["sri"]:
+        return entry["sri"]
+    return ""
+
+
+def is_valid_image_bytes(ext: str, data: bytes) -> bool:
+    if not data or len(data) > 1_000_000:
+        return False
+    if ext == ".png":
+        return len(data) >= 24 and data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR"
+    if ext in {".jpg", ".jpeg"}:
+        return len(data) >= 4 and data.startswith(b"\xff\xd8\xff") and b"\xff\xd9" in data[-64:]
+    if ext == ".gif":
+        return len(data) >= 14 and data[:6] in (b"GIF87a", b"GIF89a")
+    if ext == ".webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+def check_integrity(assets: tuple[str, ...] = MONITORED_ASSETS) -> dict:
+    """公開アセットを期待ハッシュと突き合わせ、不一致を重複なく記録して結果を返す。"""
     expected = expected_manifest()
     results = []
     mismatches = []
-    for name in MONITORED_ASSETS:
+    for name in assets:
         path = STATIC_DIR / name
-        exp = expected.get(name)
+        exp = expected_sha256(expected, name)
         actual = sha256_hex(path.read_bytes()) if path.exists() else "MISSING"
         ok = exp is not None and hmac.compare_digest(exp, actual)
         results.append({"asset": name, "ok": bool(ok)})
@@ -115,12 +142,45 @@ def check_integrity() -> dict:
             with conn.cursor() as cur:
                 for m in mismatches:
                     cur.execute(
+                        "SELECT expected_sha256, actual_sha256 "
+                        "FROM integrity_alerts "
+                        "WHERE asset_name = %s "
+                        "ORDER BY alert_id DESC LIMIT 1",
+                        (m["asset"],),
+                    )
+                    prev = cur.fetchone()
+                    if prev and prev["expected_sha256"] == m["expected"] and prev["actual_sha256"] == m["actual"]:
+                        continue
+                    cur.execute(
                         "INSERT INTO integrity_alerts (asset_name, expected_sha256, actual_sha256, action) "
                         "VALUES (%s, %s, %s, %s)",
                         (m["asset"], m["expected"], m["actual"], "blocked_and_alerted"),
                     )
             conn.commit()
-    return {"checked": len(results), "mismatches": len(mismatches), "verified": not mismatches, "assets": results}
+    return {
+        "checked": len(results),
+        "mismatches": len(mismatches),
+        "verified": not mismatches,
+        "blocked": bool(mismatches),
+        "assets": results,
+    }
+
+
+@app.middleware("http")
+async def security_and_integrity_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/static/"):
+        rel = path.removeprefix("/static/")
+        if rel in MONITORED_ASSETS:
+            status = check_integrity((rel,))
+            if not status["verified"]:
+                r = JSONResponse(status_code=503, content={"detail": "asset_integrity_mismatch"})
+                r.headers["Cache-Control"] = "no-store"
+                r.headers["X-Content-Type-Options"] = "nosniff"
+                return r
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return response
 
 
 @app.get("/ready")
@@ -144,6 +204,18 @@ def index():
 
 @app.get("/checkout", response_class=HTMLResponse)
 def checkout():
+    integrity = check_integrity()
+    if not integrity["verified"]:
+        r = HTMLResponse(
+            "<!doctype html><html lang='ja'><head><meta charset='utf-8'>"
+            "<title>一時停止中</title></head><body>"
+            "<h1>一時停止中</h1><p>配布アセットの整合性検証に失敗したため決済画面の提供を停止しました。</p>"
+            "</body></html>",
+            status_code=503,
+        )
+        r.headers["Content-Security-Policy"] = CSP
+        r.headers["Cache-Control"] = "no-store"
+        return r
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("SELECT sku, product_name, price_yen FROM products ORDER BY sku")
         products = cur.fetchall()
@@ -152,6 +224,8 @@ def checkout():
         for p in products
     )
     sri = html.escape(sri_for("payment-form.js"))
+    if not sri:
+        raise HTTPException(status_code=500, detail="missing_asset_sri")
     body = (
         "<!doctype html><html lang='ja'><head><meta charset='utf-8'>"
         "<title>ご注文手続き（架空ショップ）</title>"
@@ -213,7 +287,7 @@ def admin_orders(authorization: Optional[str] = Header(default=None)):
 
 @app.post("/admin/product-images")
 async def upload_product_image(request: Request, filename: str = "", authorization: Optional[str] = Header(default=None)):
-    # Layer 1：管理者認証＋ファイル名・拡張子・保存先パスの検査。
+    # Layer 1：管理者認証＋ファイル名・拡張子・保存先パス・ファイル内容の検査。
     if not is_admin(authorization):
         return JSONResponse(status_code=401, content={"detail": "authentication_required"})
     name = os.path.basename(filename or "")
@@ -223,11 +297,13 @@ async def upload_product_image(request: Request, filename: str = "", authorizati
     if ext not in ALLOWED_IMAGE_EXT:
         return JSONResponse(status_code=400, content={"detail": "unsupported_file_type"})
     dest = (UPLOAD_DIR / name).resolve()
-    if dest.parent != UPLOAD_DIR:
+    if dest.parent != UPLOAD_DIR or dest.is_symlink():
         return JSONResponse(status_code=400, content={"detail": "invalid_path"})
     body = await request.body()
     if len(body) > 1_000_000:
         return JSONResponse(status_code=413, content={"detail": "too_large"})
+    if not is_valid_image_bytes(ext, body):
+        return JSONResponse(status_code=400, content={"detail": "invalid_image_content"})
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(body)
     return JSONResponse(status_code=201, content={"saved": name, "url": f"/static/uploads/{name}", "bytes": len(body)})

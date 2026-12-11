@@ -12,13 +12,19 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY main.py .
 COPY static/ /srv/static/
 
-# Layer 4：ビルド時点の正しい配布アセットの期待ハッシュ（manifest）を公開ディレクトリの外に作る。
-# 実行時に /admin/integrity がこの manifest と突き合わせて改ざんを検知する。
-RUN python3 -c "import hashlib, json, pathlib; \
+# Layer 4：ビルド時点の正しい配布アセットの期待ハッシュ（SHA-256 と SRI）を公開ディレクトリの外に作る。
+# 期待ハッシュと配信アセットは root 所有にして appuser からの改ざんを防ぎ、書き込み権限は uploads/ に限定する。
+RUN python3 -c "import base64, hashlib, json, pathlib; \
 d = pathlib.Path('/srv/static'); \
-m = {n: hashlib.sha256((d / n).read_bytes()).hexdigest() for n in ('payment-form.js', 'shop.css')}; \
+names = ('payment-form.js', 'shop.css'); \
+m = {n: {'sha256': hashlib.sha256((d / n).read_bytes()).hexdigest(), 'sri': 'sha384-' + base64.b64encode(hashlib.sha384((d / n).read_bytes()).digest()).decode('ascii')} for n in names}; \
 pathlib.Path('/srv/manifest.json').write_text(json.dumps(m), encoding='utf-8')" \
-    && chown -R appuser:appuser /app /srv
+    && mkdir -p /srv/static/uploads \
+    && chown -R root:root /app /srv \
+    && chmod 0755 /app /srv /srv/static \
+    && chmod 0644 /srv/manifest.json /srv/static/payment-form.js /srv/static/shop.css \
+    && chown -R appuser:appuser /srv/static/uploads \
+    && chmod 0755 /srv/static/uploads
 
 USER appuser
 EXPOSE 8000
