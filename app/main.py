@@ -1,32 +1,54 @@
-"""教材用の架空ECショップ（main ブランチ：意図的に脆弱な構成）。
+"""教材用の架空ECショップ（solution ブランチ：多層修正済み）。
 
-学ぶ構造：
-- 商品画像のアップロード口に管理者確認がなく、ファイル名・種類も確かめず、
-  決済画面のスクリプトと同じ公開ディレクトリへ保存する（不正なファイルを置ける入口）。
-- 決済画面に CSP も SRI もなく、差し替えられたスクリプトがそのまま動き、どこへでも送信できる。
-- 配布ファイルの改ざんを検知する仕組みがない（integrity_alerts は空のまま）。
-- アプリのコンテナが外部の送信先へ自由に通信できる（サーバー側の処理が改ざんされた場合の持ち出し経路）。
-カード情報は DB に保存しない（非保持）が、それでも画面の入力は写し取られ得る。
+4層の修正：
+- Layer 1（アップロード入口）：/admin/product-images に管理者認証を必須にし、ファイル名・拡張子・
+  保存先パスを検査する。画像のみ uploads/ 配下に保存し、決済スクリプトの上書きやパス外書き込みを拒否。
+- Layer 2（配信堅牢化）：/checkout に厳格な CSP を付け、payment-form.js に SRI（integrity）を付与。
+- Layer 3（外向き通信遮断）：docker-compose.yml 側でネットワークを分離（app は内部網のみ）。
+- Layer 4（改ざん検知・運用）：公開アセットを期待ハッシュと突き合わせ、不一致を integrity_alerts に
+  記録し、管理者向けに検証結果を返す（/admin/integrity）。個人情報・カード情報は記録しない。
 """
+import base64
+import hashlib
 import hmac
 import html
+import json
 import os
 import pathlib
+import re
 import secrets
 from typing import Optional
 
 import psycopg
 from psycopg.rows import dict_row
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 SERVICE_ID = "jusnity-lab-payment-shop"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 ADMIN_TOKEN = os.environ["LAB_ADMIN_TOKEN"]
-STATIC_DIR = pathlib.Path(os.environ.get("LAB_STATIC_DIR", "/srv/static"))
+STATIC_DIR = pathlib.Path(os.environ.get("LAB_STATIC_DIR", "/srv/static")).resolve()
+UPLOAD_DIR = (STATIC_DIR / "uploads").resolve()
+MANIFEST_PATH = pathlib.Path(os.environ.get("LAB_MANIFEST", "/srv/manifest.json"))
+
+# 検証（Layer 4）とSRI（Layer 2）の対象となる配布アセット
+MONITORED_ASSETS = ("payment-form.js", "shop.css")
+ALLOWED_IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(\.[A-Za-z0-9]{1,8})$")
+
+CSP = (
+    "default-src 'none'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self'; "
+    "connect-src 'self'; "
+    "form-action 'self'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'"
+)
 
 app = FastAPI(title="Demo Shop Lab", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -59,6 +81,48 @@ def demo_authorize(order: OrderIn) -> str:
     return "authorized" if order.card_number[-1].isdigit() else "declined"
 
 
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sri_for(name: str) -> str:
+    data = (STATIC_DIR / name).read_bytes()
+    digest = hashlib.sha384(data).digest()
+    return "sha384-" + base64.b64encode(digest).decode("ascii")
+
+
+def expected_manifest() -> dict:
+    if MANIFEST_PATH.exists():
+        return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    return {}
+
+
+def check_integrity() -> dict:
+    """公開アセットを期待ハッシュと突き合わせ、不一致を記録して結果を返す。"""
+    expected = expected_manifest()
+    results = []
+    mismatches = []
+    for name in MONITORED_ASSETS:
+        path = STATIC_DIR / name
+        exp = expected.get(name)
+        actual = sha256_hex(path.read_bytes()) if path.exists() else "MISSING"
+        ok = exp is not None and hmac.compare_digest(exp, actual)
+        results.append({"asset": name, "ok": bool(ok)})
+        if not ok:
+            mismatches.append({"asset": name, "expected": exp or "UNKNOWN", "actual": actual})
+    if mismatches:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                for m in mismatches:
+                    cur.execute(
+                        "INSERT INTO integrity_alerts (asset_name, expected_sha256, actual_sha256, action) "
+                        "VALUES (%s, %s, %s, %s)",
+                        (m["asset"], m["expected"], m["actual"], "blocked_and_alerted"),
+                    )
+            conn.commit()
+    return {"checked": len(results), "mismatches": len(mismatches), "verified": not mismatches, "assets": results}
+
+
 @app.get("/ready")
 def ready():
     with get_conn() as conn, conn.cursor() as cur:
@@ -69,11 +133,13 @@ def ready():
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return HTMLResponse(
+    r = HTMLResponse(
         "<!doctype html><html lang='ja'><head><meta charset='utf-8'><title>架空ショップ（教材）</title>"
         "<link rel='stylesheet' href='/static/shop.css'></head><body>"
         "<h1>架空ショップ（教材用）</h1><p><a href='/checkout'>ご注文手続きへ</a></p></body></html>"
     )
+    r.headers["Content-Security-Policy"] = CSP
+    return r
 
 
 @app.get("/checkout", response_class=HTMLResponse)
@@ -85,6 +151,7 @@ def checkout():
         f"<option value='{html.escape(p['sku'])}'>{html.escape(p['product_name'])}（{p['price_yen']}円）</option>"
         for p in products
     )
+    sri = html.escape(sri_for("payment-form.js"))
     body = (
         "<!doctype html><html lang='ja'><head><meta charset='utf-8'>"
         "<title>ご注文手続き（架空ショップ）</title>"
@@ -106,10 +173,12 @@ def checkout():
         "<label>セキュリティコード<input name='card_cvc' autocomplete='off'></label></fieldset>"
         "<button type='submit'>注文する</button></form>"
         "<p id='result' role='status'></p>"
-        "<script src='/static/payment-form.js'></script>"
+        f"<script src='/static/payment-form.js' integrity='{sri}' crossorigin='anonymous'></script>"
         "</body></html>"
     )
-    return HTMLResponse(body)
+    r = HTMLResponse(body)
+    r.headers["Content-Security-Policy"] = CSP
+    return r
 
 
 @app.post("/api/orders", status_code=201)
@@ -143,14 +212,36 @@ def admin_orders(authorization: Optional[str] = Header(default=None)):
 
 
 @app.post("/admin/product-images")
-async def upload_product_image(request: Request, filename: str = ""):
-    # 脆弱：管理者確認がない（/admin/orders にはあるのに、ここだけ抜けている）。
-    # 脆弱：ファイル名・拡張子・中身を確かめず、決済スクリプトと同じ公開ディレクトリに上書き保存する。
+async def upload_product_image(request: Request, filename: str = "", authorization: Optional[str] = Header(default=None)):
+    # Layer 1：管理者認証＋ファイル名・拡張子・保存先パスの検査。
+    if not is_admin(authorization):
+        return JSONResponse(status_code=401, content={"detail": "authentication_required"})
+    name = os.path.basename(filename or "")
+    if name != filename or not SAFE_NAME_RE.match(name):
+        return JSONResponse(status_code=400, content={"detail": "invalid_filename"})
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in ALLOWED_IMAGE_EXT:
+        return JSONResponse(status_code=400, content={"detail": "unsupported_file_type"})
+    dest = (UPLOAD_DIR / name).resolve()
+    if dest.parent != UPLOAD_DIR:
+        return JSONResponse(status_code=400, content={"detail": "invalid_path"})
     body = await request.body()
-    dest = STATIC_DIR / filename
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    if len(body) > 1_000_000:
+        return JSONResponse(status_code=413, content={"detail": "too_large"})
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(body)
-    return {"saved": filename, "url": f"/static/{filename}", "bytes": len(body)}
+    return JSONResponse(status_code=201, content={"saved": name, "url": f"/static/uploads/{name}", "bytes": len(body)})
+
+
+@app.get("/admin/integrity")
+def admin_integrity(authorization: Optional[str] = Header(default=None)):
+    # Layer 4：配布ファイルの改ざん検知。個人情報・カード情報は一切含めない。
+    if not is_admin(authorization):
+        return JSONResponse(status_code=401, content={"detail": "authentication_required"})
+    result = check_integrity()
+    r = JSONResponse(status_code=200, content=result)
+    r.headers["Cache-Control"] = "no-store"
+    return r
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

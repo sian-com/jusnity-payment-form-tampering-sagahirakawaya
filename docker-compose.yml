@@ -1,4 +1,4 @@
-name: jusnity-lab-d184-main
+name: jusnity-lab-d184-solution
 
 services:
   db:
@@ -9,8 +9,10 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d lab_shop"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_shop"]
       interval: 2s
       timeout: 3s
       retries: 15
@@ -23,6 +25,12 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    expose:
+      - "8000"
+    # Layer 3：app は内部ネットワークのみに接続し、外部（collector を含む）へ出られない。
+    networks:
+      - appnet
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -32,14 +40,26 @@ services:
       - app
     ports:
       - "127.0.0.1:${LAB_PORT:-24320}:8080"
+    networks:
+      - edge
+      - appnet
 
-  # 教材用の「外部の送信先」役。実在の送信先ではなく、ラボの中だけで受け取った内容を表示する。
-  # main ではアプリと同じネットワークにいるため、アプリのコンテナから自由に届く（外向き通信の制限なし）。
+  # 教材用の「外部の送信先」役。solution では app と別ネットワークに隔離され、app から到達できない。
   collector:
     image: python:3.12-slim
     command: ["python3", "/srv/collector/server.py"]
     user: "65534:65534"
     volumes:
       - ./collector/server.py:/srv/collector/server.py:ro
+    networks:
+      - collector_net
     ports:
       - "127.0.0.1:${LAB_COLLECTOR_PORT:-24321}:9000"
+
+networks:
+  edge:
+  appnet:
+    internal: true
+  backend:
+    internal: true
+  collector_net:
